@@ -1,0 +1,9 @@
+{
+  "id": "obsidian-cf-sync",
+  "name": "Cloudflare Sync (E2EE)",
+  "version": "0.1.0",
+  "minAppVersion": "1.11.5",
+  "description": "Real-time end-to-end encrypted Obsidian sync using your own Cloudflare Worker, SQLite Durable Object, WebSockets, R2, and Obsidian Keychain.",
+  "author": "You",
+  "isDesktopOnly": false
+}

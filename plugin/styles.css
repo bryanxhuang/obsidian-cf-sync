@@ -1,0 +1,26 @@
+.ocs-status-bar {
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ocs-history-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--background-modifier-border);
+  gap: 12px;
+}
+
+.ocs-history-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ocs-history-sub {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+}
