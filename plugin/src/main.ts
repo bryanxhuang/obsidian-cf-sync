@@ -1,4 +1,4 @@
-import { Notice, Plugin, TFile } from "obsidian";
+import { Notice, Plugin, TFile, TFolder } from "obsidian";
 import { DEFAULT_SETTINGS, type CfSyncSettings } from "./types.ts";
 import { getOrCreateDeviceId, KeychainSecrets } from "./secrets.ts";
 import { LocalSyncJournal } from "./journal.ts";
@@ -45,6 +45,7 @@ export default class CfSyncPlugin extends Plugin {
       () => this.settings,
       deviceId,
       (status, detail) => this.updateStatus(status, detail),
+      (path) => new Notice(`Sync conflict preserved in ${path} — review conflict markers/copy.`, 10000),
     );
 
     this.addSettingTab(new CfSyncSettingTab(this.app, this));
@@ -105,18 +106,33 @@ export default class CfSyncPlugin extends Plugin {
     );
     this.registerEvent(
       this.app.vault.on("delete", (af) => {
-        if (af instanceof TFile) this.engine.scheduleLocalDelete(af.path);
+        if (af instanceof TFile) {
+          this.engine.scheduleLocalDelete(af.path);
+        } else if (af instanceof TFolder) {
+          this.engine.scheduleLocalFolderDelete(af.path);
+        }
       }),
     );
     this.registerEvent(
       this.app.vault.on("rename", (af, oldPath) => {
-        if (af instanceof TFile) this.engine.scheduleLocalRename(af, oldPath);
+        if (af instanceof TFile) {
+          this.engine.scheduleLocalRename(af, oldPath);
+        } else if (af instanceof TFolder) {
+          this.engine.scheduleLocalFolderRename(af, oldPath);
+        }
       }),
     );
 
-    // Mobile/desktop foreground catch-up (1 cursor request when returning to Obsidian)
+    // Mobile/desktop foreground & network-online catch-up + zombie WebSocket check
     this.registerDomEvent(document, "visibilitychange", () => {
       if (document.visibilityState === "visible" && this.engine.isUnlocked()) {
+        if (this.settings.liveWebSocket) this.client.ensureSocketAlive();
+        void this.engine.syncAll().catch(() => {});
+      }
+    });
+    this.registerDomEvent(window, "online", () => {
+      if (this.engine.isUnlocked()) {
+        if (this.settings.liveWebSocket) this.client.ensureSocketAlive();
         void this.engine.syncAll().catch(() => {});
       }
     });

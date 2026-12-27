@@ -81,6 +81,15 @@ export class LocalSyncJournal {
     await this.getDB().put("meta", key, "destinationKey");
   }
 
+  async getPinnedSalt(): Promise<string | undefined> {
+    const val = await this.getDB().get("meta", "pinnedSaltB64");
+    return typeof val === "string" ? val : undefined;
+  }
+
+  async setPinnedSalt(saltB64: string): Promise<void> {
+    await this.getDB().put("meta", saltB64, "pinnedSaltB64");
+  }
+
   async getFileById(fileId: string): Promise<LocalFileState | undefined> {
     return await this.getDB().get("files", fileId);
   }

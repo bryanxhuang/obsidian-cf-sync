@@ -15,6 +15,7 @@ import type {
 import { generateRandomHex, sha256Hex } from "./auth.ts";
 
 const WS_TICKET_TTL_MS = 30_000;
+const MAX_WS_PER_VAULT = 64;
 
 interface RevisionRow {
   [key: string]: SqlStorageValue;
@@ -156,6 +157,12 @@ export class VaultSyncDO extends DurableObject<Env> {
     const currentSeq = current ? current.latest_seq : 0;
 
     if (req.baseSeq !== currentSeq) {
+      if (!current) {
+        return {
+          ok: false,
+          error: "invalid_base_seq",
+        } as unknown as CommitConflictResponse;
+      }
       const latestRevRows = this.ctx.storage.sql
         .exec<RevisionRow>("SELECT * FROM revisions WHERE seq = ?", currentSeq)
         .toArray();
@@ -321,6 +328,10 @@ export class VaultSyncDO extends DurableObject<Env> {
 
     if (deletedRows.length === 0) {
       return new Response("Invalid or expired WebSocket ticket", { status: 401 });
+    }
+
+    if (this.ctx.getWebSockets().length >= MAX_WS_PER_VAULT) {
+      return new Response("Too many active WebSocket connections for vault", { status: 429 });
     }
 
     const pair = new WebSocketPair();

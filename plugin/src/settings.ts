@@ -98,6 +98,7 @@ export class CfSyncSettingTab extends PluginSettingTab {
         toggle.setValue(this.plugin.settings.liveWebSocket).onChange(async (value) => {
           this.plugin.settings.liveWebSocket = value;
           await this.plugin.saveSettings();
+          void this.plugin.restartSync().catch(() => {});
         }),
       );
 

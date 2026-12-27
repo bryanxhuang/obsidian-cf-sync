@@ -2,9 +2,11 @@ import { describe, expect, it } from "vitest";
 import { classifyFileKind, isSafeVaultPath, validateSafeVaultPath } from "../index.ts";
 
 describe("Strict Vault Path Validation (Traversal & .obsidian RCE Protection)", () => {
-  it("accepts clean vault-relative paths", () => {
+  it("accepts clean vault-relative paths and normalizes NFD Unicode to NFC", () => {
     expect(validateSafeVaultPath("Daily/2026-12-26.md")).toBe("Daily/2026-12-26.md");
     expect(validateSafeVaultPath("Attachments/photo.png")).toBe("Attachments/photo.png");
+    // macOS NFD ("Cafe\u0301.md") must normalize to NFC ("Café.md")
+    expect(validateSafeVaultPath("Notes/Cafe\u0301.md")).toBe("Notes/Caf\u00e9.md");
     expect(classifyFileKind("Daily/2026-12-26.md")).toBe("text");
     expect(classifyFileKind("Attachments/photo.png")).toBe("binary");
   });

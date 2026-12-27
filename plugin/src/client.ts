@@ -24,8 +24,11 @@ export class SyncApiClient {
   private ws: WebSocket | null = null;
   private reconnectTimer: number | null = null;
   private pingTimer: number | null = null;
+  private pongWatchdogTimer: number | null = null;
   private reconnectAttempt = 0;
   private closedByUser = false;
+  private lastOnMessage: ((msg: ServerWsMessage) => void) | null = null;
+  private lastOnStateChange: ((connected: boolean) => void) | null = null;
 
   constructor(
     private getBaseUrl: () => string,
@@ -227,19 +230,32 @@ export class SyncApiClient {
     onStateChange: (connected: boolean) => void,
   ): void {
     this.closedByUser = false;
+    this.lastOnMessage = onMessage;
+    this.lastOnStateChange = onStateChange;
     void this.openSocket(onMessage, onStateChange);
+  }
+
+  /**
+   * Detect zombie sockets after iOS/macOS sleep or network switches:
+   * sends a ping and forces a clean reconnect if no pong arrives within 3s.
+   */
+  ensureSocketAlive(): void {
+    if (this.closedByUser || !this.lastOnMessage || !this.lastOnStateChange) return;
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      if (this.reconnectTimer !== null) {
+        window.clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
+      this.reconnectAttempt = 0;
+      void this.openSocket(this.lastOnMessage, this.lastOnStateChange);
+      return;
+    }
+    this.sendPingWithWatchdog(this.ws);
   }
 
   disconnectWebSocket(): void {
     this.closedByUser = true;
-    if (this.reconnectTimer !== null) {
-      window.clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
-    if (this.pingTimer !== null) {
-      window.clearInterval(this.pingTimer);
-      this.pingTimer = null;
-    }
+    this.clearTimers();
     if (this.ws) {
       try {
         this.ws.close(1000, "Client disconnect");
@@ -248,6 +264,48 @@ export class SyncApiClient {
       }
       this.ws = null;
     }
+  }
+
+  private clearTimers(): void {
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.pingTimer !== null) {
+      window.clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    if (this.pongWatchdogTimer !== null) {
+      window.clearTimeout(this.pongWatchdogTimer);
+      this.pongWatchdogTimer = null;
+    }
+  }
+
+  private sendPingWithWatchdog(ws: WebSocket): void {
+    if (ws.readyState !== WebSocket.OPEN) return;
+    try {
+      ws.send(JSON.stringify({ type: "ping", ts: Date.now() }));
+    } catch {
+      try {
+        ws.close();
+      } catch {
+        // Ignore
+      }
+      return;
+    }
+    if (this.pongWatchdogTimer !== null) {
+      window.clearTimeout(this.pongWatchdogTimer);
+    }
+    this.pongWatchdogTimer = window.setTimeout(() => {
+      this.pongWatchdogTimer = null;
+      if (this.ws === ws) {
+        try {
+          ws.close(4000, "Pong timeout");
+        } catch {
+          // Ignore
+        }
+      }
+    }, 3_500);
   }
 
   private async openSocket(
@@ -272,9 +330,7 @@ export class SyncApiClient {
         onStateChange(true);
         if (this.pingTimer !== null) window.clearInterval(this.pingTimer);
         this.pingTimer = window.setInterval(() => {
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: "ping", ts: Date.now() }));
-          }
+          this.sendPingWithWatchdog(ws);
         }, 45_000);
       });
 
@@ -282,6 +338,13 @@ export class SyncApiClient {
         if (typeof event.data !== "string") return;
         try {
           const parsed = JSON.parse(event.data) as ServerWsMessage;
+          if (parsed.type === "pong") {
+            if (this.pongWatchdogTimer !== null) {
+              window.clearTimeout(this.pongWatchdogTimer);
+              this.pongWatchdogTimer = null;
+            }
+            return;
+          }
           onMessage(parsed);
         } catch {
           // Ignore malformed server frames
@@ -292,6 +355,10 @@ export class SyncApiClient {
         if (this.pingTimer !== null) {
           window.clearInterval(this.pingTimer);
           this.pingTimer = null;
+        }
+        if (this.pongWatchdogTimer !== null) {
+          window.clearTimeout(this.pongWatchdogTimer);
+          this.pongWatchdogTimer = null;
         }
         this.ws = null;
         onStateChange(false);

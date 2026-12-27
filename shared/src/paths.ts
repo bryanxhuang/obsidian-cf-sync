@@ -49,23 +49,26 @@ export function validateSafeVaultPath(
     throw new Error("Vault path must be a non-empty string");
   }
 
+  // Canonicalize Unicode to NFC to avoid macOS/iOS NFD vs NFC duplicate paths.
+  const inputPath = rawPath.normalize("NFC");
+
   // Reject ASCII control characters including NUL (\x00).
   // eslint-disable-next-line no-control-regex
-  if (/[\u0000-\u001f\u007f]/.test(rawPath)) {
+  if (/[\u0000-\u001f\u007f]/.test(inputPath)) {
     throw new Error("Vault path contains forbidden control characters");
   }
 
   // Reject backslashes (no Windows path separator smuggling).
-  if (rawPath.includes("\\")) {
+  if (inputPath.includes("\\")) {
     throw new Error("Vault path must not contain backslashes");
   }
 
   // Reject absolute paths, URI schemes, or drive prefixes (e.g. C:, file:).
-  if (rawPath.startsWith("/") || rawPath.endsWith("/") || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(rawPath)) {
-    throw new Error(`Vault path must be relative without scheme or leading slash: ${rawPath}`);
+  if (inputPath.startsWith("/") || inputPath.endsWith("/") || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(inputPath)) {
+    throw new Error(`Vault path must be relative without scheme or leading slash: ${inputPath}`);
   }
 
-  const segments = rawPath.split("/");
+  const segments = inputPath.split("/");
   for (const seg of segments) {
     if (seg.length === 0 || seg === "." || seg === "..") {
       throw new Error(`Vault path contains forbidden segment: ${rawPath}`);

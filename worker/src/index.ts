@@ -8,6 +8,8 @@ import { verifyBearerAuth } from "./auth.ts";
 export { VaultSyncDO } from "./VaultSyncDO.ts";
 
 const MAX_BLOB_BYTES = 200 * 1024 * 1024; // 200 MiB (matches Obsidian Sync Plus)
+const MAX_ENC_META_B64_LEN = 16_384; // 16 KiB cap on encrypted file metadata
+const MAX_VERIFIER_B64_LEN = 512;
 
 const DEFAULT_ALLOWED_ORIGINS = new Set([
   "app://obsidian.md",
@@ -40,6 +42,7 @@ function jsonResponse(
     headers: {
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
       ...corsHeaders(request),
     },
   });
@@ -114,7 +117,11 @@ export default {
             body.version !== PROTOCOL_VERSION ||
             body.vaultId !== vaultId ||
             typeof body.saltB64 !== "string" ||
+            body.saltB64.length === 0 ||
+            body.saltB64.length > 64 ||
             typeof body.verifierB64 !== "string" ||
+            body.verifierB64.length === 0 ||
+            body.verifierB64.length > MAX_VERIFIER_B64_LEN ||
             typeof body.iterations !== "number" ||
             body.iterations < 600_000
           ) {
@@ -176,6 +183,7 @@ export default {
             headers: {
               "Content-Type": "application/octet-stream",
               "Cache-Control": "private, max-age=31536000, immutable",
+              "X-Content-Type-Options": "nosniff",
               ...corsHeaders(request),
             },
           });
@@ -202,7 +210,8 @@ export default {
           body.baseSeq < 0 ||
           typeof body.deleted !== "boolean" ||
           typeof body.encMetaB64 !== "string" ||
-          body.encMetaB64.length === 0
+          body.encMetaB64.length === 0 ||
+          body.encMetaB64.length > MAX_ENC_META_B64_LEN
         ) {
           return jsonResponse(request, { error: "Invalid commit payload" }, 400);
         }
@@ -222,7 +231,8 @@ export default {
         const stub = env.VAULT_SYNC.getByName(vaultId);
         const result = await stub.commit(body as CommitRequest);
         if (!result.ok) {
-          return jsonResponse(request, result, 409);
+          const status = (result.error as string) === "invalid_base_seq" ? 400 : 409;
+          return jsonResponse(request, result, status);
         }
         return jsonResponse(request, result, 200);
       }

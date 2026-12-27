@@ -1,4 +1,4 @@
-import { TFile, type App } from "obsidian";
+import { TFile, TFolder, type App } from "obsidian";
 import {
   classifyFileKind,
   createVaultCryptoMeta,
@@ -36,6 +36,18 @@ function toCompactArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
 }
 
+function normalizePathKey(path: string): string {
+  return path.normalize("NFC");
+}
+
+function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.byteLength !== b.byteLength) return false;
+  for (let i = 0; i < a.byteLength; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 export class CfSyncEngine {
   private keys: DerivedVaultKeys | null = null;
   private syncingPaths = new Set<string>();
@@ -51,6 +63,7 @@ export class CfSyncEngine {
     private readonly getSettings: () => CfSyncSettings,
     private readonly deviceId: string,
     private readonly onStatus: (status: SyncStatusLabel, detail?: string) => void,
+    private readonly onConflictNotice?: (path: string) => void,
   ) {}
 
   isUnlocked(): boolean {
@@ -78,14 +91,29 @@ export class CfSyncEngine {
     }
     await this.journal.setDestinationKey(destKey);
 
+    const pinnedSalt = await this.journal.getPinnedSalt();
     const remoteMeta = await this.client.getVaultMeta();
     if (!remoteMeta) {
-      const { meta, keys } = await createVaultCryptoMeta(settings.vaultId, passphrase);
+      if (pinnedSalt) {
+        throw new Error(
+          "Server vault metadata disappeared unexpectedly (possible wipe/reset). Refusing to re-initialize automatically.",
+        );
+      }
+      const { meta } = await createVaultCryptoMeta(settings.vaultId, passphrase);
       const persisted = await this.client.initVaultMeta(meta);
       // Re-unlock against server's canonical meta in case another device initialized simultaneously
       this.keys = await unlockVaultWithMeta(persisted, passphrase, settings.vaultId);
+      await this.journal.setPinnedSalt(persisted.saltB64);
     } else {
+      if (pinnedSalt && pinnedSalt !== remoteMeta.saltB64) {
+        throw new Error(
+          "Server vault salt changed unexpectedly (possible tampering or vault replacement). Refusing to sync.",
+        );
+      }
       this.keys = await unlockVaultWithMeta(remoteMeta, passphrase, settings.vaultId);
+      if (!pinnedSalt) {
+        await this.journal.setPinnedSalt(remoteMeta.saltB64);
+      }
     }
   }
 
@@ -100,12 +128,19 @@ export class CfSyncEngine {
       this.client.connectWebSocket(
         (msg) => {
           if (msg.type === "change") {
-            if (msg.revision.deviceId === this.deviceId) return;
             this.enqueue(async () => {
-              await this.applyRemoteRevision(msg.revision);
-              await this.journal.setCursor(
-                Math.max(await this.journal.getCursor(), msg.revision.seq),
-              );
+              const cursor = await this.journal.getCursor();
+              if (msg.revision.seq <= cursor) return;
+              // If there is a sequence gap (missed WS frame), do a full cursor pull
+              // so we NEVER advance past an unapplied revision!
+              if (msg.revision.seq > cursor + 1) {
+                await this.pullChanges();
+                return;
+              }
+              if (msg.revision.deviceId !== this.deviceId) {
+                await this.applyRemoteRevision(msg.revision);
+              }
+              await this.journal.setCursor(msg.revision.seq);
             });
           }
         },
@@ -151,75 +186,180 @@ export class CfSyncEngine {
 
   /** Schedule a debounced push when the user edits/creates a local file. */
   scheduleLocalPush(path: string): void {
-    if (this.syncingPaths.has(path) || !this.shouldSyncPath(path)) return;
-    const prev = this.pendingPushTimers.get(path);
+    const normPath = normalizePathKey(path);
+    if (this.syncingPaths.has(normPath) || !this.shouldSyncPath(normPath)) return;
+    const prev = this.pendingPushTimers.get(normPath);
     if (prev !== undefined) window.clearTimeout(prev);
 
     const delay = Math.max(150, this.getSettings().pushDebounceMs);
     const timer = window.setTimeout(() => {
-      this.pendingPushTimers.delete(path);
+      this.pendingPushTimers.delete(normPath);
       this.enqueue(async () => {
         if (!this.keys) return;
-        const af = this.app.vault.getAbstractFileByPath(path);
+        const af = this.app.vault.getAbstractFileByPath(path) ?? this.app.vault.getAbstractFileByPath(normPath);
         if (af instanceof TFile) {
           await this.pushSingleFile(af);
         }
       });
     }, delay);
-    this.pendingPushTimers.set(path, timer);
+    this.pendingPushTimers.set(normPath, timer);
   }
 
-  /** Handle local file deletion. */
+  /** Handle local file deletion (cancels any pending push for that path). */
   scheduleLocalDelete(path: string): void {
-    if (this.syncingPaths.has(path) || !this.shouldSyncPath(path)) return;
+    const normPath = normalizePathKey(path);
+    const prev = this.pendingPushTimers.get(normPath);
+    if (prev !== undefined) {
+      window.clearTimeout(prev);
+      this.pendingPushTimers.delete(normPath);
+    }
+    if (this.syncingPaths.has(normPath) || !this.shouldSyncPath(normPath)) return;
     this.enqueue(async () => {
       if (!this.keys) return;
-      const existing = await this.journal.getActiveFileByPath(path);
+      const existing = await this.journal.getActiveFileByPath(normPath);
       if (!existing) return;
+      // Guard against rapid delete+recreate at the same path before queued task runs
+      if (this.app.vault.getAbstractFileByPath(normPath)) return;
       await this.commitDeletion(existing);
     });
   }
 
-  /** Handle local file rename: update encrypted path metadata under the SAME fileId (preserves history!). */
-  scheduleLocalRename(file: TFile, oldPath: string): void {
-    if (this.syncingPaths.has(file.path) || this.syncingPaths.has(oldPath)) return;
+  /**
+   * Handle local folder deletion (crucial on iOS/mobile where deleting a folder
+   * may not emit individual TFile delete events reliably).
+   */
+  scheduleLocalFolderDelete(folderPath: string): void {
+    const prefix = `${normalizePathKey(folderPath).replace(/\/+$/, "")}/`;
+    for (const [pendingPath, timer] of this.pendingPushTimers.entries()) {
+      if (pendingPath.startsWith(prefix)) {
+        window.clearTimeout(timer);
+        this.pendingPushTimers.delete(pendingPath);
+      }
+    }
     this.enqueue(async () => {
       if (!this.keys) return;
-      const existing = await this.journal.getActiveFileByPath(oldPath);
-      if (!this.shouldSyncPath(file.path)) {
-        if (existing) await this.commitDeletion(existing);
-        return;
+      const tracked = await this.journal.getAllFiles();
+      for (const state of tracked) {
+        const statePath = normalizePathKey(state.path);
+        if (
+          !state.deleted &&
+          statePath.startsWith(prefix) &&
+          !this.syncingPaths.has(statePath) &&
+          !this.app.vault.getAbstractFileByPath(statePath)
+        ) {
+          await this.commitDeletion(state);
+        }
       }
-      await this.pushSingleFile(file, existing);
     });
   }
 
-  /** Restore a specific historical revision (from Version History / Deleted Recovery modal). */
-  async restoreRevision(revision: RevisionRecord): Promise<string> {
-    if (!this.keys) throw new Error("Vault is locked");
-    const meta = await decryptFileMeta(this.keys, revision.encMetaB64, {
-      fileId: revision.fileId,
-      revId: revision.revId,
-      baseSeq: revision.baseSeq,
-      deleted: revision.deleted,
-      blobId: revision.blobId,
-    });
-    const safePath = validateSafeVaultPath(meta.path, {
-      configDir: this.app.vault.configDir,
-    });
-    if (meta.deleted || !meta.blobId) {
-      throw new Error("Cannot restore a tombstone revision; pick an earlier content revision");
+  /** Handle local file rename: cancel stale push timers & update encrypted path under same fileId. */
+  scheduleLocalRename(file: TFile, oldPath: string): void {
+    const normOld = normalizePathKey(oldPath);
+    const normNew = normalizePathKey(file.path);
+    const prevOld = this.pendingPushTimers.get(normOld);
+    if (prevOld !== undefined) {
+      window.clearTimeout(prevOld);
+      this.pendingPushTimers.delete(normOld);
     }
-    const encBlob = await this.client.downloadBlob(meta.blobId);
-    const plainBytes = await decryptFileBlob(this.keys, meta.fileId, meta.blobId, encBlob);
+    const prevNew = this.pendingPushTimers.get(normNew);
+    if (prevNew !== undefined) {
+      window.clearTimeout(prevNew);
+      this.pendingPushTimers.delete(normNew);
+    }
+    if (this.syncingPaths.has(normNew) || this.syncingPaths.has(normOld)) return;
+    this.enqueue(async () => {
+      if (!this.keys) return;
+      const existing = await this.journal.getActiveFileByPath(normOld);
+      const currentPath = normalizePathKey(file.path);
+      const live = this.app.vault.getAbstractFileByPath(file.path) ?? this.app.vault.getAbstractFileByPath(currentPath);
+      if (!(live instanceof TFile) || !this.shouldSyncPath(currentPath)) {
+        if (existing && !this.app.vault.getAbstractFileByPath(normOld)) {
+          await this.commitDeletion(existing);
+        }
+        return;
+      }
+      await this.pushSingleFile(live, existing);
+    });
+  }
 
-    await this.writeVaultBytes(safePath, meta.kind, plainBytes);
-    const af = this.app.vault.getAbstractFileByPath(safePath);
-    if (af instanceof TFile) {
-      const current = await this.journal.getFileById(meta.fileId);
-      await this.pushSingleFile(af, current);
+  /** Handle local folder rename (safety net if child file rename events are missed on mobile). */
+  scheduleLocalFolderRename(folder: TFolder, oldFolderPath: string): void {
+    const oldPrefix = `${normalizePathKey(oldFolderPath).replace(/\/+$/, "")}/`;
+    const newPrefix = `${normalizePathKey(folder.path).replace(/\/+$/, "")}/`;
+    for (const [pendingPath, timer] of this.pendingPushTimers.entries()) {
+      if (pendingPath.startsWith(oldPrefix)) {
+        window.clearTimeout(timer);
+        this.pendingPushTimers.delete(pendingPath);
+      }
     }
-    return safePath;
+    this.enqueue(async () => {
+      if (!this.keys) return;
+      const tracked = await this.journal.getAllFiles();
+      for (const state of tracked) {
+        const statePath = normalizePathKey(state.path);
+        if (!state.deleted && statePath.startsWith(oldPrefix)) {
+          const newPath = `${newPrefix}${statePath.slice(oldPrefix.length)}`;
+          const af = this.app.vault.getAbstractFileByPath(newPath);
+          if (af instanceof TFile && this.shouldSyncPath(newPath)) {
+            await this.pushSingleFile(af, state);
+          } else if (!this.app.vault.getAbstractFileByPath(statePath)) {
+            await this.commitDeletion(state);
+          }
+        }
+      }
+    });
+  }
+
+  /** Restore a specific historical revision (serialized through the sync queue). */
+  async restoreRevision(revision: RevisionRecord): Promise<string> {
+    let restoredPath = "";
+    await this.enqueue(async () => {
+      if (!this.keys) throw new Error("Vault is locked");
+      const meta = await decryptFileMeta(this.keys, revision.encMetaB64, {
+        fileId: revision.fileId,
+        revId: revision.revId,
+        baseSeq: revision.baseSeq,
+        deleted: revision.deleted,
+        blobId: revision.blobId,
+      });
+      const safePath = validateSafeVaultPath(meta.path, {
+        configDir: this.app.vault.configDir,
+      });
+      if (meta.deleted || !meta.blobId) {
+        throw new Error("Cannot restore a tombstone revision; pick an earlier content revision");
+      }
+      const encBlob = await this.client.downloadBlob(meta.blobId);
+      const plainBytes = await decryptFileBlob(this.keys, meta.fileId, meta.blobId, encBlob);
+
+      // Ensure we commit on top of the true latest server seq for this fileId (even if deleted locally)
+      let current = await this.journal.getFileById(meta.fileId);
+      if (!current) {
+        const hist = await this.client.getHistory(meta.fileId, 1);
+        const latestRev = hist.revisions[0];
+        if (latestRev) {
+          current = {
+            fileId: meta.fileId,
+            path: safePath,
+            latestSeq: latestRev.seq,
+            latestRevId: latestRev.revId,
+            blobId: latestRev.blobId,
+            kind: meta.kind,
+            mtime: 0,
+            size: 0,
+            deleted: latestRev.deleted,
+          };
+        }
+      }
+
+      await this.writeVaultBytes(safePath, meta.kind, plainBytes);
+      const af = this.app.vault.getAbstractFileByPath(safePath);
+      if (af instanceof TFile) {
+        await this.pushSingleFile(af, current);
+      }
+      restoredPath = safePath;
+    });
+    return restoredPath;
   }
 
   /** Pull all remote revisions since our local cursor in paginated cursor batches. */
@@ -284,27 +424,57 @@ export class CfSyncEngine {
       return;
     }
 
-    // Handle rename on remote (remove old path if path changed for same fileId)
+    // Cancel any pending debounced local push for this path before applying remote state
+    const pendingTimer = this.pendingPushTimers.get(safePath);
+    if (pendingTimer !== undefined) {
+      window.clearTimeout(pendingTimer);
+      this.pendingPushTimers.delete(safePath);
+    }
+
+    // Handle duplicate fileId collision (both devices created the same path while offline)
+    const duplicateByPath = !meta.deleted ? await this.journal.getActiveFileByPath(safePath) : undefined;
+    const isDuplicateCollision = Boolean(duplicateByPath && duplicateByPath.fileId !== meta.fileId);
+    if (isDuplicateCollision && duplicateByPath) {
+      // Tombstone the older duplicate fileId so only one active fileId owns this path
+      await this.commitDeletion(duplicateByPath);
+    }
+
+    // Handle rename on remote (remove old path ONLY if this fileId still owns oldPath)
     if (localState && !localState.deleted && localState.path !== safePath) {
-      const oldAf = this.app.vault.getAbstractFileByPath(localState.path);
-      if (oldAf instanceof TFile) {
-        this.syncingPaths.add(localState.path);
-        try {
-          await this.app.fileManager.trashFile(oldAf);
-        } finally {
-          this.syncingPaths.delete(localState.path);
+      const ownerOfOldPath = await this.journal.getActiveFileByPath(localState.path);
+      if (!ownerOfOldPath || ownerOfOldPath.fileId === meta.fileId) {
+        const oldAf = this.app.vault.getAbstractFileByPath(localState.path);
+        if (oldAf instanceof TFile) {
+          this.syncingPaths.add(localState.path);
+          try {
+            await this.app.fileManager.trashFile(oldAf);
+            await this.pruneEmptyParentFolders(localState.path);
+          } finally {
+            this.syncingPaths.delete(localState.path);
+          }
         }
       }
     }
 
     if (meta.deleted) {
-      const af = this.app.vault.getAbstractFileByPath(safePath);
-      if (af instanceof TFile) {
-        this.syncingPaths.add(safePath);
-        try {
-          await this.app.fileManager.trashFile(af);
-        } finally {
-          this.syncingPaths.delete(safePath);
+      // Only delete from disk if this fileId actually owns `safePath` (never clobber a
+      // newer fileId that replaced `safePath` during offline creation or recreate!).
+      const ownerAtPath = await this.journal.getActiveFileByPath(safePath);
+      const ownsOnDisk =
+        Boolean(localState && !localState.deleted) &&
+        (!ownerAtPath || ownerAtPath.fileId === meta.fileId);
+      if (ownsOnDisk) {
+        const af = this.app.vault.getAbstractFileByPath(safePath);
+        if (af instanceof TFile) {
+          this.syncingPaths.add(safePath);
+          try {
+            await this.app.fileManager.trashFile(af);
+            await this.pruneEmptyParentFolders(safePath);
+          } finally {
+            this.syncingPaths.delete(safePath);
+          }
+        } else {
+          await this.pruneEmptyParentFolders(safePath);
         }
       }
       await this.journal.putFile({
@@ -329,16 +499,20 @@ export class CfSyncEngine {
     const encBlob = await this.client.downloadBlob(meta.blobId);
     const remoteBytes = await decryptFileBlob(this.keys, meta.fileId, meta.blobId, encBlob);
 
-    // Check if local file diverged offline (for clean 3-way merge!)
+    // Check if local file diverged offline (for clean 3-way merge on text, or conflict copy on binary!)
     const existingAf = this.app.vault.getAbstractFileByPath(safePath);
     if (existingAf instanceof TFile && meta.kind === "text") {
       const remoteText = decoder.decode(remoteBytes);
       const localText = await this.app.vault.read(existingAf);
-      const baseText = localState?.baseText ?? "";
+      const baseText = localState?.baseText ?? duplicateByPath?.baseText ?? "";
 
       if (localText !== remoteText && localText !== baseText) {
-        const { merged } = threeWayMergeText(baseText, localText, remoteText);
-        await this.writeVaultBytes(safePath, "text", encoder.encode(merged) as Uint8Array<ArrayBuffer>);
+        const { merged, hasConflicts } = threeWayMergeText(baseText, localText, remoteText);
+        const encMerged = encoder.encode(merged);
+        const mergedBytes = new Uint8Array(new ArrayBuffer(encMerged.byteLength));
+        mergedBytes.set(encMerged);
+        await this.writeVaultBytes(safePath, "text", mergedBytes);
+        const mergedAf = this.app.vault.getAbstractFileByPath(safePath);
         await this.journal.putFile({
           fileId: meta.fileId,
           path: safePath,
@@ -346,18 +520,38 @@ export class CfSyncEngine {
           latestRevId: rev.revId,
           blobId: meta.blobId,
           kind: "text",
-          mtime: existingAf.stat.mtime,
-          size: merged.length,
+          mtime: mergedAf instanceof TFile ? mergedAf.stat.mtime : existingAf.stat.mtime,
+          size: mergedBytes.byteLength,
           deleted: false,
           baseText: remoteText,
         });
         await this.journal.markRevSeen(rev.revId, rev.seq, rev.fileId);
+        if (hasConflicts) this.onConflictNotice?.(safePath);
         // Push the merged resolution back up
-        const mergedAf = this.app.vault.getAbstractFileByPath(safePath);
         if (mergedAf instanceof TFile) {
           await this.pushSingleFile(mergedAf, await this.journal.getFileById(meta.fileId));
         }
         return;
+      }
+    } else if (existingAf instanceof TFile && meta.kind === "binary") {
+      const localBin = new Uint8Array(await this.app.vault.readBinary(existingAf));
+      const localModified =
+        !localState ||
+        isDuplicateCollision ||
+        existingAf.stat.mtime !== localState.mtime ||
+        existingAf.stat.size !== localState.size;
+      if (localModified && !bytesEqual(localBin, remoteBytes)) {
+        // Local binary changed while offline and remote also changed: preserve local copy & push it
+        const slash = safePath.lastIndexOf("/");
+        const dir = slash >= 0 ? safePath.slice(0, slash + 1) : "";
+        const name = slash >= 0 ? safePath.slice(slash + 1) : safePath;
+        const conflictPath = `${dir}CONFLICT_${Date.now()}_${name}`;
+        await this.writeVaultBytes(conflictPath, "binary", localBin);
+        this.onConflictNotice?.(safePath);
+        const conflictAf = this.app.vault.getAbstractFileByPath(conflictPath);
+        if (conflictAf instanceof TFile) {
+          await this.pushSingleFile(conflictAf);
+        }
       }
     }
 
@@ -388,10 +582,11 @@ export class CfSyncEngine {
     const seenPaths = new Set<string>();
 
     for (const file of localFiles) {
-      if (!this.shouldSyncPath(file.path)) continue;
-      seenPaths.add(file.path);
+      const normPath = normalizePathKey(file.path);
+      if (!this.shouldSyncPath(normPath)) continue;
+      seenPaths.add(normPath);
 
-      const state = await this.journal.getActiveFileByPath(file.path);
+      const state = await this.journal.getActiveFileByPath(normPath);
       if (!state || file.stat.mtime !== state.mtime || file.stat.size !== state.size) {
         await this.pushSingleFile(file, state);
       }
@@ -400,8 +595,9 @@ export class CfSyncEngine {
     // Detect files deleted locally while offline
     const tracked = await this.journal.getAllFiles();
     for (const state of tracked) {
-      if (!state.deleted && !seenPaths.has(state.path) && this.shouldSyncPath(state.path)) {
-        if (!this.app.vault.getAbstractFileByPath(state.path)) {
+      const statePath = normalizePathKey(state.path);
+      if (!state.deleted && !seenPaths.has(statePath) && this.shouldSyncPath(statePath)) {
+        if (!this.app.vault.getAbstractFileByPath(statePath)) {
           await this.commitDeletion(state);
         }
       }
@@ -418,6 +614,9 @@ export class CfSyncEngine {
     if (maxBytes > 0 && file.stat.size > maxBytes) return;
 
     const kind = classifyFileKind(safePath);
+    // Snapshot mtime BEFORE reading & uploading so edits typed while the upload is in flight
+    // are never silently masked by a mutated `file.stat.mtime`.
+    let snapMtime = file.stat.mtime;
     let plainBytes: Uint8Array<ArrayBuffer>;
     let textContent: string | undefined;
 
@@ -432,12 +631,19 @@ export class CfSyncEngine {
 
     let state = knownState ?? (await this.journal.getActiveFileByPath(safePath));
 
-    // Skip no-op mtime-only touch when text content is identical to baseText
+    // Skip no-op mtime-only touch when text content is identical to baseText (and update stored mtime)
     if (state && !state.deleted && state.path === safePath && kind === "text" && textContent === state.baseText) {
+      if (state.mtime !== snapMtime || state.size !== plainBytes.byteLength) {
+        await this.journal.putFile({
+          ...state,
+          mtime: snapMtime,
+          size: plainBytes.byteLength,
+        });
+      }
       return;
     }
 
-    for (let attempt = 0; attempt < 3; attempt++) {
+    for (let attempt = 0; attempt < 6; attempt++) {
       const fileId = state?.fileId ?? generateOpaqueId("f");
       const baseSeq = state?.latestSeq ?? 0;
       const revId = generateOpaqueId("r");
@@ -454,7 +660,7 @@ export class CfSyncEngine {
         path: safePath,
         kind,
         size: plainBytes.byteLength,
-        mtime: file.stat.mtime,
+        mtime: snapMtime,
         deleted: false,
         blobId,
         parentRevId: state?.latestRevId ?? null,
@@ -479,13 +685,21 @@ export class CfSyncEngine {
           latestRevId: res.revision.revId,
           blobId,
           kind,
-          mtime: file.stat.mtime,
+          mtime: snapMtime,
           size: plainBytes.byteLength,
           deleted: false,
           baseText: textContent,
         });
         await this.journal.markRevSeen(res.revision.revId, res.revision.seq, fileId);
-        await this.journal.setCursor(Math.max(await this.journal.getCursor(), res.revision.seq));
+        // Only advance cursor if contiguous! Never leapfrog past unseen remote seqs.
+        const curCursor = await this.journal.getCursor();
+        if (res.revision.seq === curCursor + 1) {
+          await this.journal.setCursor(res.revision.seq);
+        }
+        // If user edited the file while our upload was in flight, immediately schedule another push
+        if (file.stat.mtime !== snapMtime) {
+          this.scheduleLocalPush(safePath);
+        }
         return;
       }
 
@@ -503,21 +717,28 @@ export class CfSyncEngine {
         const remoteEnc = await this.client.downloadBlob(remoteMeta.blobId);
         const remotePlain = await decryptFileBlob(this.keys, fileId, remoteMeta.blobId, remoteEnc);
         const remoteText = decoder.decode(remotePlain);
-        const { merged } = threeWayMergeText(state?.baseText ?? "", textContent, remoteText);
+        const { merged, hasConflicts } = threeWayMergeText(state?.baseText ?? "", textContent, remoteText);
 
         textContent = merged;
         const enc = encoder.encode(merged);
         plainBytes = new Uint8Array(new ArrayBuffer(enc.byteLength));
         plainBytes.set(enc);
         await this.writeVaultBytes(safePath, "text", plainBytes);
+        snapMtime = file.stat.mtime;
+        if (hasConflicts) this.onConflictNotice?.(safePath);
       } else if (!remoteMeta.deleted && remoteMeta.blobId && kind === "binary") {
         // Binary conflict: preserve remote copy beside local file
         const remoteEnc = await this.client.downloadBlob(remoteMeta.blobId);
         const remotePlain = await decryptFileBlob(this.keys, fileId, remoteMeta.blobId, remoteEnc);
-        const slash = safePath.lastIndexOf("/");
-        const dir = slash >= 0 ? safePath.slice(0, slash + 1) : "";
-        const name = slash >= 0 ? safePath.slice(slash + 1) : safePath;
-        await this.writeVaultBytes(`${dir}CONFLICT_${Date.now()}_${name}`, "binary", remotePlain);
+        if (!bytesEqual(remotePlain, plainBytes)) {
+          const slash = safePath.lastIndexOf("/");
+          const dir = slash >= 0 ? safePath.slice(0, slash + 1) : "";
+          const name = slash >= 0 ? safePath.slice(slash + 1) : safePath;
+          const conflictPath = `${dir}CONFLICT_${Date.now()}_${name}`;
+          await this.writeVaultBytes(conflictPath, "binary", remotePlain);
+          this.onConflictNotice?.(safePath);
+          this.scheduleLocalPush(conflictPath);
+        }
       }
 
       state = {
@@ -527,7 +748,7 @@ export class CfSyncEngine {
         latestRevId: latest.revId,
         blobId: latest.blobId,
         kind,
-        mtime: file.stat.mtime,
+        mtime: snapMtime,
         size: plainBytes.byteLength,
         deleted: latest.deleted,
         baseText: textContent,
@@ -535,46 +756,102 @@ export class CfSyncEngine {
       await this.journal.markRevSeen(latest.revId, latest.seq, fileId);
     }
 
-    throw new Error(`Could not resolve concurrent conflict for ${safePath} after 3 attempts`);
+    throw new Error(`Could not resolve concurrent conflict for ${safePath} after 6 attempts`);
   }
 
-  private async commitDeletion(state: LocalFileState): Promise<void> {
+  private async commitDeletion(initialState: LocalFileState): Promise<void> {
     if (!this.keys) return;
-    const revId = generateOpaqueId("r");
-    const plainMeta: PlainFileMeta = {
-      version: PROTOCOL_VERSION,
-      fileId: state.fileId,
-      revId,
-      baseSeq: state.latestSeq,
-      path: state.path,
-      kind: state.kind,
-      size: 0,
-      mtime: Date.now(),
-      deleted: true,
-      blobId: null,
-      parentRevId: state.latestRevId,
-    };
-    const encMetaB64 = await encryptFileMeta(this.keys, plainMeta);
-    const res = await this.client.commit({
-      fileId: state.fileId,
-      revId,
-      baseSeq: state.latestSeq,
-      deviceId: this.deviceId,
-      deleted: true,
-      blobId: null,
-      encMetaB64,
-    });
-    if (res.ok) {
-      await this.journal.putFile({
-        ...state,
-        latestSeq: res.revision.seq,
-        latestRevId: res.revision.revId,
-        blobId: null,
+    let state = initialState;
+
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const revId = generateOpaqueId("r");
+      const plainMeta: PlainFileMeta = {
+        version: PROTOCOL_VERSION,
+        fileId: state.fileId,
+        revId,
+        baseSeq: state.latestSeq,
+        path: state.path,
+        kind: state.kind,
+        size: 0,
+        mtime: Date.now(),
         deleted: true,
-        baseText: undefined,
+        blobId: null,
+        parentRevId: state.latestRevId,
+      };
+      const encMetaB64 = await encryptFileMeta(this.keys, plainMeta);
+      const res = await this.client.commit({
+        fileId: state.fileId,
+        revId,
+        baseSeq: state.latestSeq,
+        deviceId: this.deviceId,
+        deleted: true,
+        blobId: null,
+        encMetaB64,
       });
-      await this.journal.markRevSeen(res.revision.revId, res.revision.seq, state.fileId);
-      await this.journal.setCursor(Math.max(await this.journal.getCursor(), res.revision.seq));
+
+      if (res.ok) {
+        await this.journal.putFile({
+          ...state,
+          latestSeq: res.revision.seq,
+          latestRevId: res.revision.revId,
+          blobId: null,
+          deleted: true,
+          baseText: undefined,
+        });
+        await this.journal.markRevSeen(res.revision.revId, res.revision.seq, state.fileId);
+        // Only advance cursor if contiguous! Never leapfrog past unseen remote seqs.
+        const curCursor = await this.journal.getCursor();
+        if (res.revision.seq === curCursor + 1) {
+          await this.journal.setCursor(res.revision.seq);
+        }
+        return;
+      }
+
+      // 409 Conflict: if remote is already deleted, adopt it; otherwise retry against latest seq.
+      const latest = res.latest;
+      await this.journal.markRevSeen(latest.revId, latest.seq, state.fileId);
+      if (latest.deleted) {
+        await this.journal.putFile({
+          ...state,
+          latestSeq: latest.seq,
+          latestRevId: latest.revId,
+          blobId: null,
+          deleted: true,
+          baseText: undefined,
+        });
+        return;
+      }
+      state = {
+        ...state,
+        latestSeq: latest.seq,
+        latestRevId: latest.revId,
+        blobId: latest.blobId,
+      };
+    }
+  }
+
+  /**
+   * Remove empty parent folders left behind after trashing a remotely deleted or moved file.
+   * Stops at the vault root and never touches non-empty folders.
+   */
+  private async pruneEmptyParentFolders(filePath: string): Promise<void> {
+    const parts = filePath.split("/");
+    parts.pop(); // drop filename
+    while (parts.length > 0) {
+      const dirPath = parts.join("/");
+      const folder = this.app.vault.getAbstractFileByPath(dirPath);
+      if (!(folder instanceof TFolder) || folder.children.length > 0) {
+        break;
+      }
+      this.syncingPaths.add(dirPath);
+      try {
+        await this.app.fileManager.trashFile(folder);
+      } catch {
+        break;
+      } finally {
+        this.syncingPaths.delete(dirPath);
+      }
+      parts.pop();
     }
   }
 
@@ -583,9 +860,10 @@ export class CfSyncEngine {
     kind: "text" | "binary",
     bytes: Uint8Array,
   ): Promise<void> {
-    this.syncingPaths.add(path);
+    const normPath = normalizePathKey(path);
+    this.syncingPaths.add(normPath);
     try {
-      const existing = this.app.vault.getAbstractFileByPath(path);
+      const existing = this.app.vault.getAbstractFileByPath(normPath);
       if (existing instanceof TFile) {
         if (kind === "text") {
           await this.app.vault.modify(existing, decoder.decode(bytes));
@@ -595,24 +873,29 @@ export class CfSyncEngine {
         return;
       }
 
-      // Ensure parent folders exist
-      const parts = path.split("/");
+      // Ensure parent folders exist (tolerate mobile vault-index race on existing folders)
+      const parts = normPath.split("/");
       parts.pop();
       let cur = "";
       for (const part of parts) {
         cur = cur ? `${cur}/${part}` : part;
         if (!this.app.vault.getAbstractFileByPath(cur)) {
-          await this.app.vault.createFolder(cur);
+          try {
+            await this.app.vault.createFolder(cur);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (!msg.toLowerCase().includes("already exists")) throw err;
+          }
         }
       }
 
       if (kind === "text") {
-        await this.app.vault.create(path, decoder.decode(bytes));
+        await this.app.vault.create(normPath, decoder.decode(bytes));
       } else {
-        await this.app.vault.createBinary(path, toCompactArrayBuffer(bytes));
+        await this.app.vault.createBinary(normPath, toCompactArrayBuffer(bytes));
       }
     } finally {
-      this.syncingPaths.delete(path);
+      this.syncingPaths.delete(normPath);
     }
   }
 
@@ -621,9 +904,10 @@ export class CfSyncEngine {
       return false;
     }
     const settings = this.getSettings();
+    const lowerPath = path.toLowerCase();
     for (const folder of settings.excludedFolders) {
-      const norm = folder.trim().replace(/^\/+|\/+$/g, "");
-      if (norm && (path === norm || path.startsWith(`${norm}/`))) {
+      const norm = folder.trim().replace(/^\/+|\/+$/g, "").toLowerCase();
+      if (norm && (lowerPath === norm || lowerPath.startsWith(`${norm}/`))) {
         return false;
       }
     }

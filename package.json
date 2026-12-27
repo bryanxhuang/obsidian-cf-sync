@@ -9,9 +9,11 @@
     "plugin"
   ],
   "scripts": {
-    "test": "npm run test --workspace=shared && npm run test --workspace=worker",
+    "test": "npm run test --workspace=shared && npm run test --workspace=worker && npm run test --workspace=plugin",
     "test:shared": "npm run test --workspace=shared",
     "test:worker": "npm run test --workspace=worker",
+    "test:plugin": "npm run test --workspace=plugin",
+    "test:sim": "npm run test:sim --workspace=plugin",
     "build:plugin": "npm run build --workspace=plugin",
     "typecheck": "npm run typecheck --workspace=shared && npm run typecheck --workspace=worker && npm run typecheck --workspace=plugin"
   }

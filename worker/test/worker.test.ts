@@ -33,6 +33,7 @@ describe("Cloudflare Worker + SQLite Durable Object + R2 Runtime Integration", (
   it("enforces constant-time Bearer auth and exposes unauthenticated health check", async () => {
     const health = await SELF.fetch("https://sync.example/v1/health");
     expect(health.status).toBe(200);
+    expect(health.headers.get("X-Content-Type-Options")).toBe("nosniff");
 
     const noAuth = await SELF.fetch("https://sync.example/v1/vault/vault_auth_1/changes");
     expect(noAuth.status).toBe(401);
@@ -41,6 +42,38 @@ describe("Cloudflare Worker + SQLite Durable Object + R2 Runtime Integration", (
       headers: { Authorization: "Bearer wrong-token" },
     });
     expect(badAuth.status).toBe(401);
+
+    // Reject oversized encrypted metadata payload (> 16 KiB)
+    const oversizedCommit = await SELF.fetch("https://sync.example/v1/vault/vault_auth_1/commit", {
+      method: "POST",
+      headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        fileId: "f_size_test_1",
+        revId: "r_size_test_1",
+        baseSeq: 0,
+        deviceId: "dev_size_test",
+        deleted: true,
+        blobId: null,
+        encMetaB64: "A".repeat(20_000),
+      }),
+    });
+    expect(oversizedCommit.status).toBe(400);
+
+    // Reject non-zero baseSeq for non-existent fileId with 400 (not 500)
+    const badBaseSeq = await SELF.fetch("https://sync.example/v1/vault/vault_auth_1/commit", {
+      method: "POST",
+      headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        fileId: "f_nonexistent_1",
+        revId: "r_nonexistent_1",
+        baseSeq: 99,
+        deviceId: "dev_size_test",
+        deleted: true,
+        blobId: null,
+        encMetaB64: "AAAA",
+      }),
+    });
+    expect(badBaseSeq.status).toBe(400);
   });
 
   it("initializes vault crypto metadata once and blocks overwrite with 409", async () => {

@@ -1,11 +1,13 @@
 {
   "name": "@obsidian-cf-sync/plugin",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "node esbuild.config.mjs",
     "build": "tsc --noEmit && node esbuild.config.mjs production",
+    "test": "vitest run",
+    "test:sim": "vitest run test/chaos.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
@@ -14,7 +16,9 @@
   },
   "devDependencies": {
     "esbuild": "^0.28.2",
+    "fake-indexeddb": "^6.2.9",
     "obsidian": "^1.16.0",
-    "typescript": "^5.8.3"
+    "typescript": "^5.8.3",
+    "vitest": "^5.1.2"
   }
 }
